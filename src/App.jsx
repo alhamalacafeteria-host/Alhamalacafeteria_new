@@ -5,12 +5,16 @@ import Sidebar from './components/Sidebar.jsx'
 import useLocalStorage from './hooks/useLocalStorage.js'
 import useToasts from './components/Toasts.jsx'
 import { fmtCurrency, toNumber } from './utils/format.js'
-
-const STORAGE_KEY = 'restaurant_entries_v2'
+import { supabase } from './supabaseClient' // 👈 make sure this file exists
 
 export default function App(){
   const { push: toast, View: Toasts } = useToasts()
-  const [entries, setEntries] = useLocalStorage(STORAGE_KEY, [])
+
+  // ENTRIES NOW IN SUPABASE, NOT LOCALSTORAGE
+  const [entries, setEntries] = useState([])
+  const [loadingEntries, setLoadingEntries] = useState(true)
+
+  // still fine in localStorage
   const [currency, setCurrency] = useLocalStorage('currency', 'BHD')
   const [theme, setTheme] = useLocalStorage('theme', 'dark')
   const [dir, setDir] = useLocalStorage('dir', 'ltr')
@@ -29,9 +33,33 @@ export default function App(){
 
   // defaults for dates
   useEffect(()=>{
-    const today = new Date(); const yyyy = today.getFullYear(); const mm = String(today.getMonth()+1).padStart(2,'0'); const dd = String(today.getDate()).padStart(2,'0')
+    const today = new Date()
+    const yyyy = today.getFullYear()
+    const mm = String(today.getMonth()+1).padStart(2,'0')
+    const dd = String(today.getDate()).padStart(2,'0')
     setDailyDate(`${yyyy}-${mm}-${dd}`)
     setReportMonth(`${yyyy}-${mm}`)
+  }, [])
+
+  // 🔄 LOAD ENTRIES FROM SUPABASE ONCE
+  useEffect(() => {
+    const loadEntries = async () => {
+      setLoadingEntries(true)
+      const { data, error } = await supabase
+        .from('entries')
+        .select('*')
+        .order('date', { ascending: true })
+
+      if (error) {
+        console.error('Error loading entries', error)
+        toast('Failed to load entries from cloud DB', 'error')
+      } else {
+        setEntries(data || [])
+      }
+      setLoadingEntries(false)
+    }
+
+    loadEntries()
   }, [])
 
   // keyboard shortcuts
@@ -81,37 +109,134 @@ export default function App(){
   useEffect(()=>{ if (page > pages) setPage(pages) }, [pages])
 
   // CRUD
-  const onSave = () => {
-    const amount = toNumber(form.amount)
-    if (!form.date) return toast('Date is required','error')
-    if (!amount || amount <= 0) return toast('Amount must be greater than 0','error')
-    const payload = { ...form, amount }
+ const onSave = async () => {
+  const amount = toNumber(form.amount)
+  if (!form.date) return toast('Date is required', 'error')
+  if (!amount || amount <= 0) return toast('Amount must be greater than 0', 'error')
+
+  const isEdit = !!form.id && entries.some(e => e.id === form.id)
+
+  // build row; only include id when editing
+  const row = {
+    ...(isEdit && { id: form.id }),     // 👈 only for edit, not for create
+    date: form.date,
+    type: form.type,
+    account: form.account,
+    amount,
+    description: form.description,
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('entries')
+      .upsert(row)        // 👈 uses POST instead of PATCH
+      .select()
+
+    console.log('upsert result', { data, error, row })
+
+    if (error) throw error
+
+    const saved = data[0]
+
+    // merge into state
     setEntries(prev => {
-      const idx = prev.findIndex(x=> x.id === form.id)
-      if (idx >= 0) { const next = prev.slice(); next[idx] = payload; return next }
-      return [...prev, { ...payload, id: String(Date.now()) }]
+      const idx = prev.findIndex(e => e.id === saved.id)
+      if (idx === -1) return [...prev, saved]
+      const next = prev.slice()
+      next[idx] = saved
+      return next
     })
-    setForm({ id:'', date:'', type:'Income', account:'Cash', amount:'', description:'' })
+
+    setForm({
+      id: '',
+      date: '',
+      type: 'Income',
+      account: 'Cash',
+      amount: '',
+      description: '',
+    })
     toast('Entry saved')
+  } catch (err) {
+    console.error('Supabase save error', err)
+    toast('Failed to save entry to cloud DB', 'error')
   }
+}
+
+
   const onReset = () => setForm({ id:'', date:'', type:'Income', account:'Cash', amount:'', description:'' })
-  const onEdit = (id) => {
-    const e = entries.find(x=> x.id === id); if (!e) return
-    setForm({ ...e }); window.location.hash = '#form'; toast('Editing entry…','warn')
+
+ const onEdit = (id) => {
+  const e = entries.find(x=> x.id === id); if (!e) return
+  console.log('editing entry', e)   // 👈 should show id as a uuid string
+  setForm({ ...e })
+  window.location.hash = '#form'
+  toast('Editing entry…','warn')
+}
+
+
+  const onDuplicate = async (id) => {
+    const e = entries.find(x => x.id === id)
+  if (!e) return
+
+  // ✅ no id here, Supabase will create a uuid
+  const newEntry = {
+    date: e.date,
+    type: e.type,
+    account: e.account,
+    amount: e.amount,
+    description: e.description,
   }
-  const onDuplicate = (id) => {
-    const e = entries.find(x=> x.id === id); if (!e) return
-    setEntries(prev => [...prev, { ...e, id: String(Date.now()) }])
-    toast('Entry duplicated')
+
+    try {
+      const { data, error } = await supabase
+        .from('entries')
+        .insert(newEntry)
+        .select()
+
+      if (error) throw error
+      const inserted = data[0]
+      setEntries(prev => [...prev, inserted])
+      toast('Entry duplicated')
+    } catch (err) {
+      console.error(err)
+      toast('Failed to duplicate entry in cloud DB', 'error')
+    }
   }
-  const onDelete = (id) => {
+
+  const onDelete = async (id) => {
     if (!confirm('Delete this entry?')) return
-    setEntries(prev => prev.filter(x=> x.id !== id))
-    toast('Entry deleted','warn')
+    try {
+      const { error } = await supabase
+        .from('entries')
+        .delete()
+        .eq('id', id)
+
+      if (error) throw error
+
+      setEntries(prev => prev.filter(x=> x.id !== id))
+      toast('Entry deleted','warn')
+    } catch (err) {
+      console.error(err)
+      toast('Failed to delete entry from cloud DB', 'error')
+    }
   }
-  const onClearAll = () => {
+
+  const onClearAll = async () => {
     if (!confirm('Clear all saved entries?')) return
-    setEntries([]); toast('All data cleared','warn')
+    try {
+      const { error } = await supabase
+        .from('entries')
+        .delete()
+        .neq('id', '') // delete all rows
+
+      if (error) throw error
+
+      setEntries([])
+      toast('All data cleared','warn')
+    } catch (err) {
+      console.error(err)
+      toast('Failed to clear cloud data', 'error')
+    }
   }
 
   // dashboard
@@ -161,23 +286,33 @@ export default function App(){
     const a = document.createElement('a'); a.href = url; a.download = filename; a.click()
     setTimeout(()=> URL.revokeObjectURL(url), 1000)
   }
-  const exportJSON = () => { const list = filtered; download('entries.json', JSON.stringify(list, null, 2), 'application/json'); toast('Exported JSON') }
+
+  const exportJSON = () => {
+    const list = filtered
+    download('entries.json', JSON.stringify(list, null, 2), 'application/json')
+    toast('Exported JSON')
+  }
+
   const exportCSV = () => {
     const list = filtered
     const header = ['Date','Type','Account','Amount','Description']
     const rows = list.map(e => [e.date, e.type, e.account, e.amount, e.description||''])
     const esc = (s) => { s=String(s).replace(/"/g,'""'); return /[",\n]/.test(s)?`"${s}"`:s }
     const csv = [header.join(','), ...rows.map(r => r.map(esc).join(','))].join('\n')
-    download('entries.csv', csv, 'text/csv'); toast('Exported CSV')
+    download('entries.csv', csv, 'text/csv')
+    toast('Exported CSV')
   }
+
   const exportDailyCSV = () => {
     if (!dailyDate) return toast('Pick a day first','error')
     const list = entries.filter(e=> e.date === dailyDate)
     const header = ['Date','Type','Account','Amount','Description']
     const rows = list.map(e => [e.date, e.type, e.account, e.amount, e.description||''])
     const csv = [header.join(','), ...rows.map(r => r.join(','))].join('\n')
-    download(`daily_${dailyDate}.csv`, csv, 'text/csv'); toast('Exported day CSV')
+    download(`daily_${dailyDate}.csv`, csv, 'text/csv')
+    toast('Exported day CSV')
   }
+
   const exportMonthlyCSV = () => {
     if (!reportMonth) return toast('Select month first','error')
     const list = entries.filter(e => e.date && e.date.startsWith(reportMonth))
@@ -197,19 +332,41 @@ export default function App(){
       return [d, ci, ce, bi, be, sales, net]
     })
     const csv = [header.join(','), ...rows.map(r => r.join(','))].join('\n')
-    download(`monthly_${reportMonth}.csv`, csv, 'text/csv'); toast('Exported monthly CSV')
+    download(`monthly_${reportMonth}.csv`, csv, 'text/csv')
+    toast('Exported monthly CSV')
   }
+
   const importJSON = async (file) => {
     if (!file) return toast('Choose a JSON file','error')
     try {
       const text = await file.text()
       const data = JSON.parse(text)
       if (!Array.isArray(data)) throw new Error('Expected array')
-      const sanitize = (e) => ({ id: e.id || String(Date.now()+Math.random()), date: e.date, type: e.type==='Expense'?'Expense':'Income', account: e.account==='Benefit'?'Benefit':'Cash', amount: toNumber(e.amount), description: e.description || '' })
+
+      const sanitize = (e) => ({
+  // ✅ no id for imported rows
+  date: e.date,
+  type: e.type === 'Expense' ? 'Expense' : 'Income',
+  account: e.account === 'Benefit' ? 'Benefit' : 'Cash',
+  amount: toNumber(e.amount),
+  description: e.description || ''
+})
+
       const cleaned = data.map(sanitize).filter(e => e.date && e.amount > 0)
-      setEntries(prev => [...prev, ...cleaned])
+
+      const { data: inserted, error } = await supabase
+        .from('entries')
+        .insert(cleaned)
+        .select()
+
+      if (error) throw error
+
+      setEntries(prev => [...prev, ...(inserted || [])])
       toast(`Imported ${cleaned.length} entr${cleaned.length===1?'y':'ies'}`)
-    } catch (err) { toast('Failed to import: '+err.message,'error') }
+    } catch (err) {
+      console.error(err)
+      toast('Failed to import: '+err.message,'error')
+    }
   }
 
   // actions from Topbar
@@ -354,10 +511,13 @@ export default function App(){
                       </tr>
                     </thead>
                     <tbody>
-                      {slice.length === 0 && (
+                      {loadingEntries && (
+                        <tr><td colSpan="6" className="sub" style={{padding:16}}>Loading entries from cloud…</td></tr>
+                      )}
+                      {!loadingEntries && slice.length === 0 && (
                         <tr><td colSpan="6" className="sub" style={{padding:16}}>No entries yet</td></tr>
                       )}
-                      {slice.map(e => (
+                      {!loadingEntries && slice.map(e => (
                         <tr key={e.id}>
                           <td>{e.date}</td>
                           <td><span className={`tag ${e.type==='Income'?'income':'expense'}`}>{e.type}</span></td>
@@ -425,7 +585,12 @@ export default function App(){
                       {monthlyDays.length>0 && (
                         (()=>{
                           const t = monthlyDays.reduce((acc, x)=>({
-                            ci: acc.ci+x.ci, ce: acc.ce+x.ce, bi: acc.bi+x.bi, be: acc.be+x.be, sales: acc.sales+x.sales, net: acc.net+x.net
+                            ci: acc.ci+x.ci,
+                            ce: acc.ce+x.ce,
+                            bi: acc.bi+x.bi,
+                            be: acc.be+x.be,
+                            sales: acc.sales+x.sales,
+                            net: acc.net+x.net
                           }), {ci:0,ce:0,bi:0,be:0,sales:0,net:0})
                           return (
                             <tr>
@@ -445,7 +610,7 @@ export default function App(){
                 </div>
               </section>
 
-              <footer className="sub">Purpose: Track restaurant income & expenses, daily and monthly summaries, and export/import data.</footer>
+              <footer className="sub">Purpose: Track restaurant income & expenses, daily and monthly summaries, and export/import data (now stored safely in cloud DB).</footer>
             </main>
           </div>
         </>
